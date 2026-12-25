@@ -17,12 +17,14 @@
  * dsh 0.1.2-rc.1+ note: dsh-client-connection now gates the `/` index.html
  * behind a launchToken + authority-bound signed cookie (BrowserAuth). The
  * gateway already authenticates the human at its own layer, so for index
- * requests we mint a loopback browser cookie via the host's PUBLIC
- * `connection.authenticatedUrl(baseUrl)` builder (the sanctioned way to obtain
- * a token-carrying URL — BrowserAuth.launchToken itself is TS-private) and
- * inject it upstream, letting authorizeIndex pass. On 0.1.1-rc.2 (no
- * BrowserAuth) getAuthenticatedUrl yields null and we fall through to a plain
- * proxy — fully backward compatible.
+ * requests we mint a loopback browser cookie via a token-carrying URL —
+ * historically the host's PUBLIC `connection.authenticatedUrl(baseUrl)`
+ * builder, and on dsh 0.3.0 the launch token captured from the
+ * `webserver/entry-url` event (see src/launch-auth.js). Either way
+ * getAuthenticatedUrl supplies the URL and we inject the minted cookie
+ * upstream, letting authorizeIndex pass. When no credential is available the
+ * mint fails closed (no cookie injected; the upstream auth gate answers 401)
+ * and a clear warning is logged once per failure episode.
  */
 
 import http from 'node:http'
@@ -41,8 +43,13 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ])
 
-/** Create a proxy target from an http upstream URL string. */
-function createProxy(upstream, getAuthenticatedUrl) {
+/**
+ * Create a proxy target from an http upstream URL string.
+ * @param {string} upstream loopback http origin of the dsh webserver
+ * @param {(origin: string) => string|null} getAuthenticatedUrl token-URL source
+ * @param {{ warn?: (msg: string) => void }} [options] failure diagnostics sink
+ */
+function createProxy(upstream, getAuthenticatedUrl, options = {}) {
   const target = new URL(upstream)
   if (target.protocol !== 'http:') {
     throw new Error(`user-management: upstream must be plain http (loopback), got ${target.protocol}`)
@@ -54,6 +61,14 @@ function createProxy(upstream, getAuthenticatedUrl) {
   const upstreamAuthority = port === 80 ? host : `${host}:${port}`
   /** Origin header we present upstream, matching the rewritten Host. */
   const upstreamOrigin = `http://${upstreamAuthority}`
+  /** Failure diagnostics: throttled to one line per mint-failure episode. */
+  const warn = typeof options.warn === 'function' ? options.warn : () => {}
+  let mintWarned = false
+  const warnMint = (reason) => {
+    if (mintWarned) return
+    mintWarned = true
+    warn(`user-management: gateway proxy fails closed — ${reason} (no dsh cookie injected; the upstream auth gate will answer 401)`)
+  }
 
   // dsh-client-connection browser-session cookie for upstreamAuthority.
   // Minted once via the host's authenticatedUrl() token exchange, reused
@@ -120,6 +135,7 @@ function createProxy(upstream, getAuthenticatedUrl) {
         authUrl = null
       }
       if (!authUrl) {
+        warnMint('no dsh launch credential — connection.authenticatedUrl missing and no webserver/entry-url token captured')
         resolve(false)
         return
       }
@@ -128,6 +144,7 @@ function createProxy(upstream, getAuthenticatedUrl) {
         const parsed = new URL(authUrl)
         path = `${parsed.pathname}${parsed.search}` || '/'
       } catch {
+        warnMint(`authenticated URL is not parseable: ${String(authUrl).slice(0, 80)}`)
         resolve(false)
         return
       }
@@ -151,10 +168,15 @@ function createProxy(upstream, getAuthenticatedUrl) {
               .join('; ')
           }
           authRes.resume()
+          if (dshCookie) mintWarned = false
+          if (!dshCookie) warnMint(`token exchange answered ${authRes.statusCode || '?'} without a dsh cookie`)
           resolve(!!dshCookie)
         },
       )
-      authReq.on('error', () => resolve(false))
+      authReq.on('error', (err) => {
+        warnMint(`token exchange request failed (${err.code || err.message})`)
+        resolve(false)
+      })
       authReq.end()
     })
 

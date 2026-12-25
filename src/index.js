@@ -82,6 +82,10 @@ import {
 import { renderLoginPage } from './login-page.js'
 import { createGateway } from './gateway-core.js'
 import { createCertStore, inspectCertPair, CertStoreError } from './cert-store.js'
+import {
+  createAuthenticatedUrlProvider,
+  createLaunchTokenCapture,
+} from './launch-auth.js'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
@@ -1023,14 +1027,26 @@ const plugin = {
     }
 
     // dsh 0.1.2-rc.1+ gates `/` index.html behind a launchToken + signed
-    // browser cookie (dsh-client-connection BrowserAuth). The injected
-    // `connection` service exposes the PUBLIC authenticatedUrl(baseUrl)
-    // builder — the sanctioned way to obtain a token-carrying URL (reading
-    // BrowserAuth.launchToken directly would couple us to a TS-private
-    // field). We hand the gateway a builder that binds the token URL to the
-    // upstream origin at call time, so hot-reloaded upstreams stay in sync.
-    // On 0.1.1-rc.2 (no BrowserAuth) the builder stays null and the proxy
-    // falls through to a plain passthrough — backward compatible.
+    // browser cookie (dsh-client-connection BrowserAuth). dsh 0.1.x–0.2.x
+    // exposed the PUBLIC `connection.authenticatedUrl(baseUrl)` builder; dsh
+    // 0.3.0 removed it and moved the token to the `webserver/entry-url` event
+    // (the token plugin contributes `{label:'dsh web', url:
+    // auth.authenticatedUrl(baseUrl)}`). We listen for that event, and can
+    // also re-query it synchronously at mint time (the official pattern used
+    // by remote-connection's loginUrl RPC), so hot-reloaded upstreams stay in
+    // sync. Hosts without either channel yield no credential — the proxy then
+    // fails closed at the upstream auth gate instead of bypassing it.
+    const launchTokenCapture = createLaunchTokenCapture()
+    if (typeof ctx.on === 'function') {
+      ctx.effect(() => {
+        const off = ctx.on('webserver/entry-url', (baseUrl, entries) => {
+          if (launchTokenCapture.capture(baseUrl, entries)) {
+            log('user-management: dsh launch token captured from webserver/entry-url — gateway proxy can mint upstream cookies')
+          }
+        })
+        return () => { try { off() } catch { /* disposer already gone */ } }
+      }, 'user-management: dsh launch token capture')
+    }
     let authenticatedUrlBuilder = null
     if (typeof ctx.inject === 'function') {
       ctx.inject(['connection'], (fiber) => {
@@ -1046,12 +1062,13 @@ const plugin = {
         } catch { authenticatedUrlBuilder = null }
       })
     }
-    // Binds at call time: proxy.js invokes getAuthenticatedUrl(origin) and
-    // needs the token URL string, not the builder function itself. Returning
-    // the bare builder (v0.8.0) made new URL(fn) throw inside the mint and
-    // silently skip cookie minting — masked on 0.1.1-rc.2 where the builder
-    // is null and the plain-proxy fallback was used regardless.
-    const getAuthenticatedUrl = (origin) => (authenticatedUrlBuilder ? authenticatedUrlBuilder(origin) : null)
+    const getAuthenticatedUrl = createAuthenticatedUrlProvider({
+      builder: (origin) => (authenticatedUrlBuilder ? authenticatedUrlBuilder(origin) : null),
+      capture: launchTokenCapture,
+      emitEntryUrl: typeof ctx.emit === 'function' && ctx.webServer
+        ? (baseUrl, entries) => { ctx.emit(ctx.webServer, 'webserver/entry-url', baseUrl, entries) }
+        : undefined,
+    })
 
     // The decider runs on every gateway request: IP-ban check (403) → session
     // resolve → gate decision (allow/redirect/401). onAccess feeds the activity
@@ -1301,7 +1318,14 @@ const plugin = {
         if (method !== 'GET' && method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' })
         await ready
         const cookies = parseCookies(req.headers && req.headers.cookie)
-        const session = await store.resolveSession(cookies[SESSION_COOKIE])
+        // Gateway link: the proxy replaces the cookie jar with the loopback
+        // dsh cookie and forwards the acting UM session as `x-um-session`
+        // (the same channel dsh-git-server already trusts). Direct-to-host
+        // link keeps reading the plain `um_session` cookie.
+        const forwarded = req.headers && typeof req.headers['x-um-session'] === 'string'
+          ? req.headers['x-um-session'].trim()
+          : ''
+        const session = await store.resolveSession(cookies[SESSION_COOKIE] || forwarded || null)
         if (!session || session.user.role !== 'admin') return sendJson(res, 403, { error: '需要管理员权限' })
         return sendJson(res, 200, gatewayLifecycle())
       },
