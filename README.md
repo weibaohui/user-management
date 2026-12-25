@@ -186,6 +186,7 @@ user-management:
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
-| 0.9.7 | 0.1.7-rc.2 | 当前版本，已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |
+| 0.9.7 | 0.1.7-rc.2 | 已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |
+| 0.10.1 | 0.1.7-rc.2 – 0.3.0-rc.4 | 已在 @deepseek-ai/dsh@0.3.0-rc.4 下真机验证：gateway 代理改用官方 `webserver/entry-url` 事件捕获 launch token 铸 dsh cookie（0.3.0 移除了 `connection.authenticatedUrl`；0.1.x–0.2.x 仍走旧路回退） |
 
 > **发版约定**：每次发布新版本时，请在上表追加一行，记录该插件版本实际验证所用的 `@deepseek-ai/dsh` 版本。`package.json` 的 `engines.dsh` 声明最低支持版本；本表记录实际验证版本，二者配合使用。
