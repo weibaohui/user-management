@@ -48,6 +48,53 @@ after(async () => {
   await new Promise((resolve) => upstream.close(resolve))
 })
 
+// Gated upstream with per-token cookies, for the rotation/fail-closed tests:
+//   GET /?token=T1 -> 303 Set-Cookie: dshcookie=stale
+//   GET /?token=T2 -> 303 Set-Cookie: dshcookie=fresh
+//   GET /?token=BAD -> 401 (no cookie)
+//   GET / + dshcookie=fresh -> 200 index; anything else -> 401
+let rotating, rotatingPort
+
+before(async () => {
+  rotating = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://upstream.invalid')
+    if ((url.pathname === '/' || url.pathname === '/index.html') && url.searchParams.has('token')) {
+      const token = url.searchParams.get('token')
+      if (token === 'T1') {
+        res.writeHead(303, { 'set-cookie': ['dshcookie=stale; Path=/'], location: '/' })
+        res.end()
+        return
+      }
+      if (token === 'T2') {
+        res.writeHead(303, { 'set-cookie': ['dshcookie=fresh; Path=/'], location: '/' })
+        res.end()
+        return
+      }
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('unauthorized')
+      return
+    }
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      if ((req.headers.cookie || '').includes('dshcookie=fresh')) {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end('<html><body>index</body></html>')
+      } else {
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('dsh web authentication required')
+      }
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('api')
+  })
+  await new Promise((resolve) => rotating.listen(0, '127.0.0.1', resolve))
+  rotatingPort = rotating.address().port
+})
+
+after(async () => {
+  await new Promise((resolve) => rotating.close(resolve))
+})
+
 // Drive a proxy: spin a one-shot http server whose handler is proxy.handleRequest,
 // issue one client GET, then close. Returns { status, headers, body }.
 function get(proxy, path, headers = {}) {
@@ -117,5 +164,45 @@ test('index with a query string still counts as index and gets the cookie', asyn
   const res = await get(proxy, '/?foo=bar')
   assert.equal(res.status, 200, `expected 200, got ${res.status}`)
   assert.ok(proxy.getDshCookie(), 'cookie minted for index with query')
+  proxy.close()
+})
+
+test('dsh 0.3.0 with no credential fails closed and logs one clear warning', async () => {
+  const warns = []
+  const proxy = createProxy(`http://127.0.0.1:${upstreamPort}`, () => null, { warn: (msg) => warns.push(msg) })
+  const res = await get(proxy, '/')
+  assert.equal(res.status, 401, 'no cookie minted → the upstream auth gate answers 401 (fail closed)')
+  assert.equal(proxy.getDshCookie(), null)
+  assert.equal(warns.length, 1, 'exactly one warning per failure episode')
+  assert.match(warns[0], /fails closed/)
+  assert.match(warns[0], /webserver\/entry-url/)
+  proxy.close()
+})
+
+test('a 401 from upstream refreshes the cookie with the NEW token URL', async () => {
+  // Simulates a dsh restart / token rotation: the first mint binds a stale
+  // cookie, the index gate rejects it, and the proxy must re-mint using the
+  // fresh token instead of looping the stale one.
+  let mintCalls = 0
+  const proxy = createProxy(`http://127.0.0.1:${rotatingPort}`, (origin) => {
+    mintCalls += 1
+    return `${origin}/?token=${mintCalls === 1 ? 'T1' : 'T2'}`
+  })
+  const res = await get(proxy, '/')
+  assert.equal(res.status, 200, `stale cookie refreshed, got ${res.status}: ${res.body}`)
+  assert.match(res.body, /index/)
+  assert.equal(mintCalls, 2, 'exactly one refresh after the upstream 401')
+  assert.match(proxy.getDshCookie(), /dshcookie=fresh/, 'the NEW cookie is cached for later requests')
+  proxy.close()
+})
+
+test('a token exchange without a cookie fails closed with one warning', async () => {
+  const warns = []
+  const proxy = createProxy(`http://127.0.0.1:${rotatingPort}`, (origin) => `${origin}/?token=BAD`, { warn: (msg) => warns.push(msg) })
+  const res = await get(proxy, '/')
+  assert.equal(res.status, 401)
+  assert.equal(proxy.getDshCookie(), null)
+  assert.equal(warns.length, 1)
+  assert.match(warns[0], /without a dsh cookie/)
   proxy.close()
 })
